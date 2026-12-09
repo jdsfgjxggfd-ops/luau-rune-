@@ -29,6 +29,46 @@ private struct LuauTextDocument: FileDocument {
     }
 }
 
+private struct DocumentFilePicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            onPick(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
 private struct LuauExecutionOutput: Sendable {
     let success: Bool
     let hasGui: Bool
@@ -357,29 +397,17 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showFullscreenGui) {
             fullscreenGuiOverlay
         }
-        .fileExporter(
-            isPresented: $showExporter,
-            document: exportDoc,
-            contentType: .plainText,
-            defaultFilename: currentFileName
-        ) { result in
-            if case .success = result {
-                showToast("Đã xuất file \(currentFileName)")
-            }
-        }
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: [.plainText, .sourceCode, .item]
-        ) { result in
-            if case .success(let url) = result {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    code = text
-                    currentFileName = url.lastPathComponent
-                    showToast("Đã mở \(currentFileName)")
+        .sheet(isPresented: $showImporter) {
+            DocumentFilePicker(
+                onPick: { url in
+                    showImporter = false
+                    importScript(from: url)
+                },
+                onCancel: {
+                    showImporter = false
                 }
-            }
+            )
+            .ignoresSafeArea()
         }
         .alert("Lưu tệp Luau", isPresented: $showSaveAlert) {
             TextField("Tên tệp (vd: gui.luau)", text: $newFileName)
@@ -463,8 +491,25 @@ struct ContentView: View {
             }
             .navigationTitle(currentFileName)
             .navigationBarTitleDisplayMode(.inline)
+            .fileExporter(
+                isPresented: $showExporter,
+                document: exportDoc,
+                contentType: .plainText,
+                defaultFilename: currentFileName
+            ) { result in
+                if case .success = result {
+                    showToast("Đã xuất file \(currentFileName)")
+                }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
+                    Button {
+                        hideKeyboard()
+                        showImporter = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                    }
+
                     Menu {
                         ForEach(LuauSamples.all, id: \.title) { sample in
                             Button(sample.title) {
@@ -474,12 +519,30 @@ struct ContentView: View {
                             }
                         }
                         Divider()
-                        Button { showImporter = true } label: {
-                            Label("Mở file .luau từ máy", systemImage: "doc.badge.plus")
+                        Button {
+                            hideKeyboard()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                showImporter = true
+                            }
+                        } label: {
+                            Label("Nhập file .luau / .lua / .txt", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                                code = pasted
+                                currentFileName = "clipboard.luau"
+                                showToast("Đã dán code từ bộ nhớ tạm")
+                            } else {
+                                showToast("Bộ nhớ tạm đang trống")
+                            }
+                        } label: {
+                            Label("Dán code từ Clipboard", systemImage: "doc.on.clipboard")
                         }
                         Button {
                             exportDoc = LuauTextDocument(text: code)
-                            showExporter = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                showExporter = true
+                            }
                         } label: {
                             Label("Xuất ra file .luau", systemImage: "square.and.arrow.up")
                         }
@@ -710,6 +773,34 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Tệp Luau đã lưu")
+        }
+    }
+
+    private func importScript(from url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        do {
+            let data = try Data(contentsOf: url)
+            var text: String
+            if let utf8 = String(data: data, encoding: .utf8) {
+                text = utf8
+            } else if let utf16 = String(data: data, encoding: .utf16) {
+                text = utf16
+            } else if let latin1 = String(data: data, encoding: .isoLatin1) {
+                text = latin1
+            } else {
+                text = String(decoding: data, as: UTF8.self)
+            }
+            if text.hasPrefix("\u{FEFF}") {
+                text.removeFirst()
+            }
+            code = text
+            currentFileName = url.lastPathComponent
+            execOutput = nil
+            showToast("Đã nhập \(currentFileName)")
+        } catch {
+            showToast("Lỗi đọc file: \(error.localizedDescription)")
         }
     }
 
