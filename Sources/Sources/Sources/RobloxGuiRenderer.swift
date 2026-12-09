@@ -87,8 +87,6 @@ enum RbxBackdropStyle: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - Helpers chuyển đổi kiểu Roblox sang SwiftUI
-
 private func rbxColor(_ rgb: [Double], transparency: Double = 0) -> Color {
     let r = rgb.count > 0 ? rgb[0] : 1
     let g = rgb.count > 1 ? rgb[1] : 1
@@ -98,10 +96,10 @@ private func rbxColor(_ rgb: [Double], transparency: Double = 0) -> Color {
 }
 
 private func evalUDim2(_ arr: [Double], parentSize: CGSize) -> CGSize {
-    let sx = arr.count > 0 ? arr[0] : 0
-    let ox = arr.count > 1 ? arr[1] : 0
-    let sy = arr.count > 2 ? arr[2] : 0
-    let oy = arr.count > 3 ? arr[3] : 0
+    let sx = CGFloat(arr.count > 0 ? arr[0] : 0)
+    let ox = CGFloat(arr.count > 1 ? arr[1] : 0)
+    let sy = CGFloat(arr.count > 2 ? arr[2] : 0)
+    let oy = CGFloat(arr.count > 3 ? arr[3] : 0)
     return CGSize(
         width: max(0, parentSize.width * sx + ox),
         height: max(0, parentSize.height * sy + oy)
@@ -109,10 +107,10 @@ private func evalUDim2(_ arr: [Double], parentSize: CGSize) -> CGSize {
 }
 
 private func evalPosition(_ arr: [Double], parentSize: CGSize) -> CGPoint {
-    let px = arr.count > 0 ? arr[0] : 0
-    let pox = arr.count > 1 ? arr[1] : 0
-    let py = arr.count > 2 ? arr[2] : 0
-    let poy = arr.count > 3 ? arr[3] : 0
+    let px = CGFloat(arr.count > 0 ? arr[0] : 0)
+    let pox = CGFloat(arr.count > 1 ? arr[1] : 0)
+    let py = CGFloat(arr.count > 2 ? arr[2] : 0)
+    let poy = CGFloat(arr.count > 3 ? arr[3] : 0)
     return CGPoint(
         x: parentSize.width * px + pox,
         y: parentSize.height * py + poy
@@ -197,14 +195,12 @@ private func sortRbxChildren(_ children: [RbxGuiNode], sortOrder: String) -> [Rb
 private func computePaddingInsets(_ arr: [Double]?, size: CGSize) -> EdgeInsets {
     guard let p = arr, p.count == 8 else { return EdgeInsets() }
     return EdgeInsets(
-        top: max(0, size.height * p[0] + p[1]),
-        leading: max(0, size.width * p[4] + p[5]),
-        bottom: max(0, size.height * p[2] + p[3]),
-        trailing: max(0, size.width * p[6] + p[7])
+        top: max(0, size.height * CGFloat(p[0]) + CGFloat(p[1])),
+        leading: max(0, size.width * CGFloat(p[4]) + CGFloat(p[5])),
+        bottom: max(0, size.height * CGFloat(p[2]) + CGFloat(p[3])),
+        trailing: max(0, size.width * CGFloat(p[6]) + CGFloat(p[7]))
     )
 }
-
-// MARK: - Viewport Chính Hiển Thị Giao Diện Roblox
 
 struct RobloxGuiViewport: View {
     let snapshot: RbxGuiSnapshot
@@ -298,12 +294,13 @@ private struct RobloxNodeView: View {
     private var computedSize: CGSize {
         var sz = evalUDim2(node.size, parentSize: parentSize)
         if let ar = node.aspectRatio, ar > 0 {
+            let arCG = CGFloat(ar)
             if sz.width > 0 && sz.height > 0 {
-                let targetH = sz.width / ar
+                let targetH = sz.width / arCG
                 if targetH <= sz.height {
                     sz.height = targetH
                 } else {
-                    sz.width = sz.height * ar
+                    sz.width = sz.height * arCG
                 }
             }
         }
@@ -313,7 +310,7 @@ private struct RobloxNodeView: View {
     private var cornerRadius: CGFloat {
         guard let c = node.corner, c.count >= 2 else { return 0 }
         let minDim = min(computedSize.width, computedSize.height)
-        return max(0, CGFloat(minDim * c[0] + c[1]))
+        return max(0, minDim * CGFloat(c[0]) + CGFloat(c[1]))
     }
 
     var body: some View {
@@ -322,8 +319,8 @@ private struct RobloxNodeView: View {
         } else {
             let sz = computedSize
             let pos = evalPosition(node.position, parentSize: parentSize)
-            let ax = node.anchorPoint.count > 0 ? node.anchorPoint[0] : 0
-            let ay = node.anchorPoint.count > 1 ? node.anchorPoint[1] : 0
+            let ax = CGFloat(node.anchorPoint.count > 0 ? node.anchorPoint[0] : 0)
+            let ay = CGFloat(node.anchorPoint.count > 1 ? node.anchorPoint[1] : 0)
             let centerX = pos.x + sz.width * (0.5 - ax)
             let centerY = pos.y + sz.height * (0.5 - ay)
 
@@ -350,13 +347,9 @@ private struct RobloxNodeView: View {
         )
 
         let base = ZStack(alignment: .topLeading) {
-            // 1. Nền (BackgroundColor3 + UIGradient)
             backgroundFill(shape: shape)
-
-            // 2. Nội dung riêng của từng loại control
             controlContent(innerSize: innerSize, pad: pad)
 
-            // 3. Các node con (Frame, Button, Layout...)
             if node.className == "ScrollingFrame" {
                 scrollingChildrenView(innerSize: innerSize, pad: pad)
             } else {
@@ -423,7 +416,7 @@ private struct RobloxNodeView: View {
         switch node.className {
         case "TextLabel", "TextButton":
             Text(node.text)
-                .font(rbxFont(node.font, size: node.textScaled ? max(10, innerSize.height * 0.55) : node.textSize))
+                .font(rbxFont(node.font, size: node.textScaled ? max(10.0, Double(innerSize.height) * 0.55) : node.textSize))
                 .foregroundStyle(rbxColor(node.textColor, transparency: node.textTransparency))
                 .multilineTextAlignment(rbxTextAlignment(node.textXAlign))
                 .lineLimit(node.textWrapped ? nil : 1)
@@ -489,9 +482,9 @@ private struct RobloxNodeView: View {
         } else if let list = node.listLayout {
             let ordered = sortRbxChildren(node.children.filter(\.visible), sortOrder: list.sortOrder)
             let isHoriz = list.direction == "Horizontal"
-            let padScale = list.padding.count > 0 ? list.padding[0] : 0
-            let padOffset = list.padding.count > 1 ? list.padding[1] : 0
-            let spacing = CGFloat(max(0, (isHoriz ? innerSize.width : innerSize.height) * padScale + padOffset))
+            let padScale = CGFloat(list.padding.count > 0 ? list.padding[0] : 0)
+            let padOffset = CGFloat(list.padding.count > 1 ? list.padding[1] : 0)
+            let spacing = max(0, (isHoriz ? innerSize.width : innerSize.height) * padScale + padOffset)
 
             if isHoriz {
                 let vAlign: VerticalAlignment = list.vAlign == "Center" ? .center : (list.vAlign == "Bottom" ? .bottom : .top)
