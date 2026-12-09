@@ -59,6 +59,7 @@ struct RbxGuiNode: Codable, Identifiable, Sendable, Equatable {
     let textSize: Double
     let textScaled: Bool
     let textWrapped: Bool
+    let richText: Bool?
     let font: String
     let textXAlign: String
     let textYAlign: String
@@ -84,6 +85,13 @@ enum RbxBackdropStyle: String, CaseIterable, Identifiable {
     case robloxDark = "Nền Roblox"
     case baseplate = "Baseplate"
     case transparent = "Lưới mờ"
+    var id: String { rawValue }
+}
+
+private enum RbxCanvasMode: String, CaseIterable, Identifiable {
+    case landscapeFit = "16:9 Chuẩn"
+    case rotatedFull = "Xoay ngang"
+    case nativePortrait = "Màn dọc"
     var id: String { rawValue }
 }
 
@@ -143,6 +151,22 @@ private func rbxFont(_ fontName: String, size: Double) -> Font {
     return .system(size: sz, weight: weight, design: design)
 }
 
+private func cleanRobloxText(_ raw: String, isRich: Bool) -> String {
+    guard isRich || raw.contains("<font") || raw.contains("<b>") || raw.contains("<br") else {
+        return raw
+    }
+    var s = raw
+        .replacingOccurrences(of: "<br/>", with: "\n")
+        .replacingOccurrences(of: "<br>", with: "\n")
+        .replacingOccurrences(of: "<br />", with: "\n")
+    s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+    return s
+        .replacingOccurrences(of: "&lt;", with: "<")
+        .replacingOccurrences(of: "&gt;", with: ">")
+        .replacingOccurrences(of: "&amp;", with: "&")
+        .replacingOccurrences(of: "&quot;", with: "\"")
+}
+
 private func rbxAlignment(x: String, y: String) -> Alignment {
     let h: HorizontalAlignment = {
         switch x {
@@ -192,6 +216,13 @@ private func sortRbxChildren(_ children: [RbxGuiNode], sortOrder: String) -> [Rb
     }
 }
 
+private func sortByZIndex(_ children: [RbxGuiNode]) -> [RbxGuiNode] {
+    children.sorted {
+        if $0.zIndex != $1.zIndex { return $0.zIndex < $1.zIndex }
+        return $0.id < $1.id
+    }
+}
+
 private func computePaddingInsets(_ arr: [Double]?, size: CGSize) -> EdgeInsets {
     guard let p = arr, p.count == 8 else { return EdgeInsets() }
     return EdgeInsets(
@@ -202,30 +233,85 @@ private func computePaddingInsets(_ arr: [Double]?, size: CGSize) -> EdgeInsets 
     )
 }
 
+// MARK: - Viewport chính (Tự thu phóng đúng tỉ lệ màn Roblox 854x480)
+
 struct RobloxGuiViewport: View {
     let snapshot: RbxGuiSnapshot
     let backdrop: RbxBackdropStyle
     let onEvent: (Int32, String, String) -> Void
 
+    @State private var canvasMode: RbxCanvasMode = .landscapeFit
+    private let virtualSize = CGSize(width: 854, height: 480)
+
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .topLeading) {
+            ZStack {
                 backdropView
 
-                ForEach(snapshot.screens) { screen in
-                    if screen.visible {
-                        RobloxScreenLayer(
-                            screen: screen,
-                            viewportSize: geo.size,
-                            onEvent: onEvent
-                        )
-                    }
+                switch canvasMode {
+                case .landscapeFit:
+                    let scale = min(
+                        max(0.1, geo.size.width / virtualSize.width),
+                        max(0.1, geo.size.height / virtualSize.height)
+                    )
+                    screensCanvas(size: virtualSize)
+                        .frame(width: virtualSize.width, height: virtualSize.height)
+                        .scaleEffect(scale)
+                        .frame(width: geo.size.width, height: geo.size.height)
+
+                case .rotatedFull:
+                    let scale = min(
+                        max(0.1, geo.size.height / virtualSize.width),
+                        max(0.1, geo.size.width / virtualSize.height)
+                    )
+                    screensCanvas(size: virtualSize)
+                        .frame(width: virtualSize.width, height: virtualSize.height)
+                        .scaleEffect(scale)
+                        .rotationEffect(.degrees(90))
+                        .frame(width: geo.size.width, height: geo.size.height)
+
+                case .nativePortrait:
+                    screensCanvas(size: geo.size)
+                        .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
-            .animation(.easeInOut(duration: 0.2), value: snapshot.screens)
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 4) {
+                    ForEach(RbxCanvasMode.allCases) { mode in
+                        Button(mode.rawValue) {
+                            canvasMode = mode
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(canvasMode == mode ? Color.blue : Color.black.opacity(0.45), in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                }
+                .padding(6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.bottom, 8)
+            }
+            .animation(.easeInOut(duration: 0.16), value: snapshot.screens)
         }
+    }
+
+    @ViewBuilder
+    private func screensCanvas(size: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(snapshot.screens) { screen in
+                if screen.visible {
+                    RobloxScreenLayer(
+                        screen: screen,
+                        viewportSize: size,
+                        onEvent: onEvent
+                    )
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -264,7 +350,7 @@ private struct RobloxScreenLayer: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             if screen.className == "ScreenGui" || screen.className == "Folder" {
-                ForEach(screen.children) { child in
+                ForEach(sortByZIndex(screen.children)) { child in
                     RobloxNodeView(
                         node: child,
                         parentSize: viewportSize,
@@ -345,54 +431,70 @@ private struct RobloxNodeView: View {
             width: max(0, size.width - pad.leading - pad.trailing),
             height: max(0, size.height - pad.top - pad.bottom)
         )
+        let shouldClip = node.clipsDescendants || node.className == "ScrollingFrame" || node.className == "CanvasGroup"
 
-        let base = ZStack(alignment: .topLeading) {
-            backgroundFill(shape: shape)
+        let contentLayer = ZStack(alignment: .topLeading) {
             controlContent(innerSize: innerSize, pad: pad)
 
             if node.className == "ScrollingFrame" {
-                scrollingChildrenView(innerSize: innerSize, pad: pad)
+                scrollingChildrenView(size: size, innerSize: innerSize, pad: pad)
             } else {
-                childrenContainer(innerSize: innerSize, pad: pad)
+                childrenContainer(size: size, innerSize: innerSize, pad: pad)
             }
         }
         .frame(
-            width: node.automaticSize == "X" || node.automaticSize == "XY" ? nil : size.width,
-            height: node.automaticSize == "Y" || node.automaticSize == "XY" ? nil : size.height,
+            width: (node.automaticSize == "X" || node.automaticSize == "XY") ? nil : size.width,
+            height: (node.automaticSize == "Y" || node.automaticSize == "XY") ? nil : size.height,
             alignment: .topLeading
         )
-        .clipShape(shape)
+        .background {
+            backgroundFill(shape: shape)
+                .allowsHitTesting(false)
+        }
         .overlay {
             if let stroke = node.stroke {
                 shape.stroke(
                     rbxColor(stroke.color, transparency: stroke.transparency),
                     lineWidth: CGFloat(max(0.5, stroke.thickness))
                 )
+                .allowsHitTesting(false)
             } else if node.borderSize > 0 {
                 shape.stroke(
                     rbxColor(node.borderColor, transparency: node.bgTransparency),
                     lineWidth: CGFloat(node.borderSize)
                 )
+                .allowsHitTesting(false)
+            }
+        }
+
+        let finalBox = Group {
+            if shouldClip {
+                contentLayer.clipShape(shape)
+            } else {
+                contentLayer
             }
         }
 
         if node.clickable && node.className != "TextBox" {
-            base
+            finalBox
                 .contentShape(shape)
-                .onTapGesture {
-                    onEvent(node.id, "click", "")
+                .onTapGesture { location in
+                    let payload = String(format: "%.1f,%.1f", Double(location.x), Double(location.y))
+                    onEvent(node.id, "click", payload)
                 }
         } else {
-            base
+            finalBox
         }
     }
 
     @ViewBuilder
     private func backgroundFill(shape: RoundedRectangle) -> some View {
-        if let grad = node.gradient, !grad.stops.isEmpty {
+        if node.bgTransparency >= 0.995 {
+            EmptyView()
+        } else if let grad = node.gradient, !grad.stops.isEmpty {
             let rad = grad.rotation * .pi / 180.0
-            let dx = cos(rad) * 0.5
-            let dy = sin(rad) * 0.5
+            let dx = CGFloat(cos(rad) * 0.5)
+            let dy = CGFloat(sin(rad) * 0.5)
             let stops = grad.stops.sorted { $0.time < $1.time }.map {
                 Gradient.Stop(
                     color: rbxColor($0.color, transparency: node.bgTransparency),
@@ -415,20 +517,24 @@ private struct RobloxNodeView: View {
     private func controlContent(innerSize: CGSize, pad: EdgeInsets) -> some View {
         switch node.className {
         case "TextLabel", "TextButton":
-            Text(node.text)
-                .font(rbxFont(node.font, size: node.textScaled ? max(10.0, Double(innerSize.height) * 0.55) : node.textSize))
-                .foregroundStyle(rbxColor(node.textColor, transparency: node.textTransparency))
-                .multilineTextAlignment(rbxTextAlignment(node.textXAlign))
-                .lineLimit(node.textWrapped ? nil : 1)
-                .minimumScaleFactor(node.textScaled ? 0.35 : 1.0)
-                .padding(pad)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: rbxAlignment(x: node.textXAlign, y: node.textYAlign))
+            let displayText = cleanRobloxText(node.text, isRich: node.richText ?? false)
+            if !displayText.isEmpty {
+                Text(displayText)
+                    .font(rbxFont(node.font, size: node.textScaled ? max(10.0, Double(innerSize.height) * 0.58) : node.textSize))
+                    .foregroundStyle(rbxColor(node.textColor, transparency: node.textTransparency))
+                    .multilineTextAlignment(rbxTextAlignment(node.textXAlign))
+                    .lineLimit(node.textWrapped ? nil : 1)
+                    .minimumScaleFactor(node.textScaled ? 0.35 : 0.85)
+                    .padding(pad)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: rbxAlignment(x: node.textXAlign, y: node.textYAlign))
+                    .allowsHitTesting(false)
+            }
 
         case "TextBox":
             RbxTextBoxView(node: node, pad: pad, onEvent: onEvent)
 
         case "ImageLabel", "ImageButton":
-            if let imgURL = resolveRbxImageURL(node.image) {
+            if let imgURL = resolveRbxImageURL(node.image), node.imageTransparency < 0.995 {
                 AsyncImage(url: imgURL) { phase in
                     switch phase {
                     case .success(let image):
@@ -437,12 +543,12 @@ private struct RobloxNodeView: View {
                             .scaledToFit()
                             .opacity(max(0, min(1, 1.0 - node.imageTransparency)))
                     default:
-                        Image(systemName: "photo")
-                            .foregroundStyle(rbxColor(node.imageColor, transparency: node.imageTransparency).opacity(0.6))
+                        EmptyView()
                     }
                 }
                 .padding(pad)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
             }
 
         default:
@@ -451,7 +557,7 @@ private struct RobloxNodeView: View {
     }
 
     @ViewBuilder
-    private func scrollingChildrenView(innerSize: CGSize, pad: EdgeInsets) -> some View {
+    private func scrollingChildrenView(size: CGSize, innerSize: CGSize, pad: EdgeInsets) -> some View {
         let axes: Axis.Set = {
             switch node.scrollingDirection {
             case "X": return .horizontal
@@ -467,16 +573,16 @@ private struct RobloxNodeView: View {
 
         ScrollView(axes, showsIndicators: true) {
             if node.listLayout != nil || node.gridLayout != nil {
-                childrenContainer(innerSize: innerSize, pad: pad)
+                childrenContainer(size: size, innerSize: innerSize, pad: pad, inScrollView: true)
             } else {
-                childrenContainer(innerSize: effectiveCanvas, pad: pad)
+                childrenContainer(size: effectiveCanvas, innerSize: effectiveCanvas, pad: pad, inScrollView: true)
                     .frame(width: effectiveCanvas.width, height: effectiveCanvas.height, alignment: .topLeading)
             }
         }
     }
 
     @ViewBuilder
-    private func childrenContainer(innerSize: CGSize, pad: EdgeInsets) -> some View {
+    private func childrenContainer(size: CGSize, innerSize: CGSize, pad: EdgeInsets, inScrollView: Bool = false) -> some View {
         if node.children.isEmpty {
             EmptyView()
         } else if let list = node.listLayout {
@@ -494,7 +600,12 @@ private struct RobloxNodeView: View {
                     }
                 }
                 .padding(pad)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: rbxAlignment(x: list.hAlign, y: list.vAlign))
+                .frame(
+                    minWidth: inScrollView ? size.width : nil,
+                    maxWidth: inScrollView ? nil : .infinity,
+                    maxHeight: .infinity,
+                    alignment: rbxAlignment(x: list.hAlign, y: list.vAlign)
+                )
             } else {
                 let hAlign: HorizontalAlignment = list.hAlign == "Center" ? .center : (list.hAlign == "Right" ? .trailing : .leading)
                 VStack(alignment: hAlign, spacing: spacing) {
@@ -503,7 +614,12 @@ private struct RobloxNodeView: View {
                     }
                 }
                 .padding(pad)
-                .frame(maxWidth: .infinity, alignment: rbxAlignment(x: list.hAlign, y: list.vAlign))
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: inScrollView ? size.height : nil,
+                    maxHeight: inScrollView ? nil : .infinity,
+                    alignment: rbxAlignment(x: list.hAlign, y: list.vAlign)
+                )
             }
         } else if let grid = node.gridLayout {
             let ordered = sortRbxChildren(node.children.filter(\.visible), sortOrder: grid.sortOrder)
@@ -527,7 +643,7 @@ private struct RobloxNodeView: View {
             .frame(maxWidth: .infinity, alignment: rbxAlignment(x: grid.hAlign, y: grid.vAlign))
         } else {
             ZStack(alignment: .topLeading) {
-                ForEach(node.children) { child in
+                ForEach(sortByZIndex(node.children)) { child in
                     RobloxNodeView(
                         node: child,
                         parentSize: innerSize,
@@ -536,8 +652,8 @@ private struct RobloxNodeView: View {
                     )
                 }
             }
-            .padding(pad)
             .frame(width: innerSize.width, height: innerSize.height, alignment: .topLeading)
+            .offset(x: pad.leading, y: pad.top)
         }
     }
 }
