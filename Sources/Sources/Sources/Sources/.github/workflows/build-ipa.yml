@@ -1,0 +1,109 @@
+name: Build Luau Studio IPA (Official Luau VM)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Chọn Xcode mới nhất
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Chọn Xcode: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Cài CMake và XcodeGen nếu chưa có
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Tải và biên dịch nhân Luau C++ chính thức (iOS arm64)
+        run: |
+          git clone --depth 1 https://github.com/luau-lang/luau.git /tmp/luau
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          cmake -S /tmp/luau -B /tmp/build-luau \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DLUAU_BUILD_CLI=OFF \
+            -DLUAU_BUILD_TESTS=OFF \
+            -DLUAU_BUILD_WEB=OFF \
+            -DLUAU_WERROR=OFF
+
+          cmake --build /tmp/build-luau --target Luau.Compiler Luau.VM -j$(sysctl -n hw.ncpu)
+
+          rm -rf Vendor/Luau
+          mkdir -p Vendor/Luau/include
+
+          cp -R /tmp/luau/VM/include/* Vendor/Luau/include/
+          cp -R /tmp/luau/Compiler/include/* Vendor/Luau/include/
+          cp -R /tmp/luau/Common/include/* Vendor/Luau/include/
+
+          ARCHIVES=$(find /tmp/build-luau -name '*.a' | tr '\n' ' ')
+          echo "Gộp thư viện: $ARCHIVES"
+          libtool -static -o Vendor/Luau/libLuauAll.a $ARCHIVES
+          ls -lh Vendor/Luau/libLuauAll.a
+
+      - name: Tạo Xcode project bằng XcodeGen
+        run: xcodegen generate
+
+      - name: Build Luau Studio (iOS arm64 Unsigned)
+        run: |
+          xcodebuild \
+            -project LuauRunner.xcodeproj \
+            -scheme LuauRunner \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+
+      - name: Đóng gói file .ipa
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Lỗi: Không tìm thấy file .app sau khi build."
+            exit 1
+          fi
+          rm -rf Payload LuauRunner.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr LuauRunner.ipa Payload
+          ls -lh LuauRunner.ipa
+
+      - name: Xuất thẳng file .ipa lên GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0-build-${{ github.run_number }}"
+          gh release create "$TAG" LuauRunner.ipa \
+            --target "${{ github.sha }}" \
+            --title "Luau Studio IPA ($TAG)" \
+            --notes "Ứng dụng chạy ngôn ngữ Luau gốc (Official Luau VM) trên iOS." \
+            --latest
