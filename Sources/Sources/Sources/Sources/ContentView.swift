@@ -37,14 +37,14 @@ private struct LuauExecutionOutput: Sendable {
     let errorMessage: String
 }
 
-/// Quản lý phiên Luau VM an toàn luồng (giữ máy ảo sống để nhận click từ GUI)
-private final class LuauVMController: @unchecked Sendable {
+private final class LuauVMController: ObservableObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.luaustudio.vm.serial")
     private var sessionPtr: UnsafeMutableRawPointer?
 
     deinit {
-        let ptr = sessionPtr
-        if let ptr { luau_session_destroy(ptr) }
+        if let ptr = sessionPtr {
+            luau_session_destroy(ptr)
+        }
     }
 
     func run(code: String, timeoutMs: Int32) async -> (LuauExecutionOutput, RbxGuiSnapshot) {
@@ -139,7 +139,6 @@ private enum LuauSamples {
             screenGui.Name = "DemoHubUI"
             screenGui.Parent = Players.LocalPlayer.PlayerGui
 
-            -- Khung chính giữa màn hình
             local main = Instance.new("Frame")
             main.Size = UDim2.new(0, 330, 0, 380)
             main.Position = UDim2.new(0.5, 0, 0.5, 0)
@@ -147,14 +146,12 @@ private enum LuauSamples {
             main.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
             main.Parent = screenGui
 
-            local mainCorner = Instance.new("UICorner", main)
-            mainCorner.CornerRadius = UDim.new(0, 14)
+            Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
 
             local mainStroke = Instance.new("UIStroke", main)
             mainStroke.Color = Color3.fromRGB(70, 130, 255)
             mainStroke.Thickness = 1.5
 
-            -- Thanh tiêu đề có Gradient
             local header = Instance.new("Frame", main)
             header.Size = UDim2.new(1, 0, 0, 48)
             header.BackgroundColor3 = Color3.fromRGB(35, 95, 220)
@@ -174,7 +171,6 @@ private enum LuauSamples {
             title.TextSize = 16
             title.TextXAlignment = Enum.TextXAlignment.Left
 
-            -- Nút đóng / mở gọn
             local closeBtn = Instance.new("TextButton", header)
             closeBtn.Size = UDim2.new(0, 30, 0, 30)
             closeBtn.Position = UDim2.new(1, -10, 0.5, 0)
@@ -186,7 +182,6 @@ private enum LuauSamples {
             closeBtn.TextSize = 14
             Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
 
-            -- Vùng cuộn chứa các nút tính năng
             local scroll = Instance.new("ScrollingFrame", main)
             scroll.Size = UDim2.new(1, -20, 1, -104)
             scroll.Position = UDim2.new(0, 10, 0, 56)
@@ -242,7 +237,6 @@ private enum LuauSamples {
             addToggle("ESP Player", 2)
             addToggle("Fast Attack", 3)
 
-            -- Ô nhập tốc độ
             local speedBox = Instance.new("TextBox", scroll)
             speedBox.Size = UDim2.new(1, 0, 0, 40)
             speedBox.LayoutOrder = 4
@@ -252,8 +246,7 @@ private enum LuauSamples {
             speedBox.Font = Enum.Font.Gotham
             speedBox.TextSize = 13
             Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 10)
-            local boxPad = Instance.new("UIPadding", speedBox)
-            boxPad.PaddingLeft = UDim.new(0, 12)
+            Instance.new("UIPadding", speedBox).PaddingLeft = UDim.new(0, 12)
 
             speedBox.FocusLost:Connect(function()
                 statusLabel.Text = `Đã đặt tốc độ: {speedBox.Text}`
@@ -322,7 +315,7 @@ struct ContentView: View {
     @State private var exportDoc = LuauTextDocument()
     @State private var toastText: String?
 
-    @State private var vmController = LuauVMController()
+    @StateObject private var vmController = LuauVMController()
 
     private let storageKey = "luau_studio_saved_files_v2"
     private let quickTokens = ["local ", "Instance.new(\"\")", "UDim2.new()", "Color3.fromRGB()", "function ", "end", "+=", "`{}`"]
@@ -339,7 +332,7 @@ struct ContentView: View {
                 .tabItem {
                     Label("Xem GUI", systemImage: "macwindow")
                 }
-                .badge(guiSnapshot.screens.isEmpty ? nil : "\(guiSnapshot.screens.count)")
+                .badge(guiSnapshot.screens.count)
                 .tag(1)
 
             filesTab
@@ -394,8 +387,6 @@ struct ContentView: View {
             Button("Lưu") { saveCurrentScript() }
         }
     }
-
-    // MARK: - Tab 1: Code Editor
 
     private var editorTab: some View {
         NavigationStack {
@@ -513,8 +504,6 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Tab 2: Interactive Roblox GUI Preview
-
     private var guiPreviewTab: some View {
         NavigationStack {
             VStack(spacing: 10) {
@@ -559,7 +548,6 @@ struct ContentView: View {
                     .padding(.horizontal)
                 }
 
-                // Thanh log mini hiển thị kết quả print() ngay khi bấm nút GUI
                 if let out = execOutput {
                     let latestLine = (!out.errorMessage.isEmpty ? out.errorMessage : out.output)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,8 +604,6 @@ struct ContentView: View {
             }
         }
     }
-
-    // MARK: - Console
 
     private var consoleSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -689,8 +675,6 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Tab 3: Saved Files
-
     private var filesTab: some View {
         NavigationStack {
             List {
@@ -729,8 +713,6 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - VM Actions
-
     private func runLuau(autoOpenGui: Bool) {
         isRunning = true
         let normalized = code
@@ -744,11 +726,13 @@ struct ContentView: View {
 
         Task {
             let (result, snapshot) = await vmController.run(code: normalized, timeoutMs: timeoutMs)
-            execOutput = result
-            guiSnapshot = snapshot
-            isRunning = false
-            if autoOpenGui && !snapshot.screens.isEmpty {
-                selectedTab = 1
+            await MainActor.run {
+                execOutput = result
+                guiSnapshot = snapshot
+                isRunning = false
+                if autoOpenGui && !snapshot.screens.isEmpty {
+                    selectedTab = 1
+                }
             }
         }
     }
@@ -756,17 +740,19 @@ struct ContentView: View {
     private func handleGuiInteraction(nodeId: Int32, eventName: String, arg: String) {
         Task {
             let (result, snapshot) = await vmController.fireEvent(nodeId: nodeId, eventName: eventName, arg: arg)
-            guiSnapshot = snapshot
-            if !result.output.isEmpty || !result.errorMessage.isEmpty {
-                let prevOut = execOutput?.output ?? ""
-                let combinedOut = prevOut + result.output
-                execOutput = LuauExecutionOutput(
-                    success: result.success,
-                    hasGui: result.hasGui,
-                    elapsedMs: result.elapsedMs,
-                    output: combinedOut,
-                    errorMessage: result.errorMessage
-                )
+            await MainActor.run {
+                guiSnapshot = snapshot
+                if !result.output.isEmpty || !result.errorMessage.isEmpty {
+                    let prevOut = execOutput?.output ?? ""
+                    let combinedOut = prevOut + result.output
+                    execOutput = LuauExecutionOutput(
+                        success: result.success,
+                        hasGui: result.hasGui,
+                        elapsedMs: result.elapsedMs,
+                        output: combinedOut,
+                        errorMessage: result.errorMessage
+                    )
+                }
             }
         }
     }
