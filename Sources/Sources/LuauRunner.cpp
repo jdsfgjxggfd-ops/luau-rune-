@@ -86,12 +86,13 @@ int luau_tick(lua_State *L) {
     return 1;
 }
 
-// Hệ thống giả lập Roblox GUI chuẩn xác chạy ngay trong Luau VM
 const char *kRobloxGuiShim = R"LUAU(
 local __nodesById = {}
 local __nextId = 1
+local VIEWPORT_W, VIEWPORT_H = 854, 480
+local __lastMouseX, __lastMouseY = 427, 240
 
--- ===== Enum Proxy (Hỗ trợ mọi Enum.X.Y chuẩn Roblox) =====
+-- ===== Enum Proxy =====
 local function makeEnumItem(enumName, itemName)
     return setmetatable({
         Name = itemName,
@@ -108,7 +109,9 @@ end
 
 Enum = setmetatable({}, {
     __index = function(self, enumName)
-        local group = setmetatable({}, {
+        local group = setmetatable({
+            GetEnumItems = function() return {} end,
+        }, {
             __index = function(g, itemName)
                 local item = makeEnumItem(enumName, itemName)
                 rawset(g, itemName, item)
@@ -121,11 +124,12 @@ Enum = setmetatable({}, {
     end,
 })
 
--- ===== DataTypes: UDim, UDim2, Color3, Vector2, ColorSequence, TweenInfo =====
+-- ===== DataTypes =====
 UDim = {}
 local UDimMT = {
     __add = function(a, b) return UDim.new(a.Scale + b.Scale, a.Offset + b.Offset) end,
     __sub = function(a, b) return UDim.new(a.Scale - b.Scale, a.Offset - b.Offset) end,
+    __eq = function(a, b) return type(b) == "table" and a.Scale == b.Scale and a.Offset == b.Offset end,
     __tostring = function(a) return string.format("{%g, %g}", a.Scale, a.Offset) end,
 }
 function UDim.new(scale, offset)
@@ -139,6 +143,11 @@ local UDim2MT = {
     end,
     __sub = function(a, b)
         return UDim2.new(a.X.Scale - b.X.Scale, a.X.Offset - b.X.Offset, a.Y.Scale - b.Y.Scale, a.Y.Offset - b.Y.Offset)
+    end,
+    __eq = function(a, b)
+        return type(b) == "table" and a.__type == "UDim2" and b.__type == "UDim2"
+            and a.X.Scale == b.X.Scale and a.X.Offset == b.X.Offset
+            and a.Y.Scale == b.Y.Scale and a.Y.Offset == b.Y.Offset
     end,
     __index = {
         Lerp = function(self, goal, alpha)
@@ -168,18 +177,29 @@ function UDim2.fromScale(x, y) return UDim2.new(x or 0, 0, y or 0, 0) end
 function UDim2.fromOffset(x, y) return UDim2.new(0, x or 0, 0, y or 0) end
 
 Vector2 = {}
-local Vector2MT = {
+local Vector2MT
+Vector2MT = {
     __add = function(a, b) return Vector2.new(a.X + b.X, a.Y + b.Y) end,
     __sub = function(a, b) return Vector2.new(a.X - b.X, a.Y - b.Y) end,
+    __unm = function(a) return Vector2.new(-a.X, -a.Y) end,
     __mul = function(a, b)
+        if type(a) == "number" then return Vector2.new(a * b.X, a * b.Y) end
         if type(b) == "number" then return Vector2.new(a.X * b, a.Y * b) end
         return Vector2.new(a.X * b.X, a.Y * b.Y)
     end,
+    __div = function(a, b)
+        if type(b) == "number" then return Vector2.new(a.X / b, a.Y / b) end
+        return Vector2.new(a.X / b.X, a.Y / b.Y)
+    end,
+    __eq = function(a, b) return type(b) == "table" and a.X == b.X and a.Y == b.Y end,
     __index = {
         Lerp = function(self, goal, alpha)
-            return Vector2.new(self.X + (goal.X - self.X) * alpha, self.Y + (goal.Y - self.Y) * alpha)
+            local a = alpha or 0
+            return Vector2.new(self.X + (goal.X - self.X) * a, self.Y + (goal.Y - self.Y) * a)
         end,
+        Dot = function(self, other) return self.X * other.X + self.Y * other.Y end,
     },
+    __tostring = function(a) return string.format("%g, %g", a.X, a.Y) end,
 }
 function Vector2.new(x, y)
     local vx, vy = x or 0, y or 0
@@ -188,8 +208,73 @@ end
 Vector2.zero = Vector2.new(0, 0)
 Vector2.one = Vector2.new(1, 1)
 
+Vector3 = {}
+local Vector3MT
+Vector3MT = {
+    __add = function(a, b) return Vector3.new(a.X + b.X, a.Y + b.Y, a.Z + b.Z) end,
+    __sub = function(a, b) return Vector3.new(a.X - b.X, a.Y - b.Y, a.Z - b.Z) end,
+    __unm = function(a) return Vector3.new(-a.X, -a.Y, -a.Z) end,
+    __mul = function(a, b)
+        if type(a) == "number" then return Vector3.new(a * b.X, a * b.Y, a * b.Z) end
+        if type(b) == "number" then return Vector3.new(a.X * b, a.Y * b, a.Z * b) end
+        return Vector3.new(a.X * b.X, a.Y * b.Y, a.Z * b.Z)
+    end,
+    __div = function(a, b)
+        if type(b) == "number" then return Vector3.new(a.X / b, a.Y / b, a.Z / b) end
+        return Vector3.new(a.X / b.X, a.Y / b.Y, a.Z / b.Z)
+    end,
+    __eq = function(a, b) return type(b) == "table" and a.X == b.X and a.Y == b.Y and a.Z == b.Z end,
+    __index = function(self, k)
+        if k == "Unit" then
+            local m = self.Magnitude
+            if m > 0 then return Vector3.new(self.X / m, self.Y / m, self.Z / m) end
+            return Vector3.new(0, 0, 0)
+        elseif k == "Lerp" then
+            return function(s, goal, alpha)
+                local a = alpha or 0
+                return Vector3.new(s.X + (goal.X - s.X) * a, s.Y + (goal.Y - s.Y) * a, s.Z + (goal.Z - s.Z) * a)
+            end
+        elseif k == "Dot" then
+            return function(s, o) return s.X * o.X + s.Y * o.Y + s.Z * o.Z end
+        end
+        return nil
+    end,
+    __tostring = function(a) return string.format("%g, %g, %g", a.X, a.Y, a.Z) end,
+}
+function Vector3.new(x, y, z)
+    local vx, vy, vz = x or 0, y or 0, z or 0
+    return setmetatable({
+        X = vx, Y = vy, Z = vz,
+        Magnitude = math.sqrt(vx * vx + vy * vy + vz * vz),
+        __type = "Vector3",
+    }, Vector3MT)
+end
+Vector3.zero = Vector3.new(0, 0, 0)
+Vector3.one = Vector3.new(1, 1, 1)
+
+CFrame = {}
+local CFrameMT = {
+    __mul = function(a, b)
+        if type(b) == "table" and b.__type == "Vector3" then
+            return Vector3.new(a.X + b.X, a.Y + b.Y, a.Z + b.Z)
+        end
+        return CFrame.new((a.X or 0) + (b.X or 0), (a.Y or 0) + (b.Y or 0), (a.Z or 0) + (b.Z or 0))
+    end,
+}
+function CFrame.new(x, y, z)
+    if type(x) == "table" and x.__type == "Vector3" then
+        return setmetatable({ X = x.X, Y = x.Y, Z = x.Z, Position = x, LookVector = Vector3.new(0, 0, -1), __type = "CFrame" }, CFrameMT)
+    end
+    local pos = Vector3.new(x or 0, y or 0, z or 0)
+    return setmetatable({ X = pos.X, Y = pos.Y, Z = pos.Z, Position = pos, LookVector = Vector3.new(0, 0, -1), __type = "CFrame" }, CFrameMT)
+end
+function CFrame.Angles() return CFrame.new(0, 0, 0) end
+function CFrame.lookAt(a) return CFrame.new(a) end
+CFrame.identity = CFrame.new(0, 0, 0)
+
 Color3 = {}
 local Color3MT = {
+    __eq = function(a, b) return type(b) == "table" and a.R == b.R and a.G == b.G and a.B == b.B end,
     __index = {
         Lerp = function(self, goal, alpha)
             local a = alpha or 0
@@ -201,6 +286,20 @@ local Color3MT = {
         end,
         ToHex = function(self)
             return string.format("%02x%02x%02x", math.floor(self.R * 255 + 0.5), math.floor(self.G * 255 + 0.5), math.floor(self.B * 255 + 0.5))
+        end,
+        ToHSV = function(self)
+            local r, g, b = self.R, self.G, self.B
+            local mx, mn = math.max(r, g, b), math.min(r, g, b)
+            local d = mx - mn
+            local h = 0
+            if d > 0 then
+                if mx == r then h = ((g - b) / d) % 6
+                elseif mx == g then h = (b - r) / d + 2
+                else h = (r - g) / d + 4 end
+                h = h / 6
+            end
+            local s = mx == 0 and 0 or d / mx
+            return h, s, mx
         end,
     },
 }
@@ -270,8 +369,11 @@ Font = {
         return { Family = tostring(family or ""), Weight = weight, Style = style, Name = tostring(family or "Gotham") }
     end,
     fromEnum = function(e) return { Name = tostring(e or "Gotham") } end,
+    fromId = function(id) return { Name = "Gotham" } end,
+    fromName = function(n) return { Name = tostring(n or "Gotham") } end,
 }
 Rect = { new = function(a, b, c, d) return { Min = Vector2.new(a, b), Max = Vector2.new(c, d) } end }
+BrickColor = { new = function() return { Color = Color3.new(1, 1, 1), Name = "White" } end }
 
 -- ===== Signal (RBXScriptSignal) =====
 local function createSignal()
@@ -288,6 +390,7 @@ local function createSignal()
         table.insert(conns, c)
         return c
     end
+    sig.connect = sig.Connect
     function sig:Once(fn)
         local conn
         conn = sig:Connect(function(...)
@@ -302,7 +405,10 @@ local function createSignal()
         for i, c in ipairs(conns) do copy[i] = c end
         for _, c in ipairs(copy) do
             if c.Connected and type(c._fn) == "function" then
-                c._fn(...)
+                local ok, err = pcall(c._fn, ...)
+                if not ok then
+                    warn("[Callback] " .. tostring(err))
+                end
             end
         end
     end
@@ -312,25 +418,48 @@ local function createSignal()
     return sig
 end
 
+local function makeInputObject(inputType, state, posX, posY, deltaX, deltaY)
+    local changedSig = createSignal()
+    local propSigs = {}
+    local obj = {
+        UserInputType = inputType or Enum.UserInputType.MouseButton1,
+        UserInputState = state or Enum.UserInputState.Begin,
+        KeyCode = Enum.KeyCode.Unknown,
+        Position = Vector3.new(posX or __lastMouseX, posY or __lastMouseY, 0),
+        Delta = Vector3.new(deltaX or 0, deltaY or 0, 0),
+        Changed = changedSig,
+    }
+    function obj:GetPropertyChangedSignal(prop)
+        if not propSigs[prop] then propSigs[prop] = createSignal() end
+        return propSigs[prop]
+    end
+    function obj:_setState(newState)
+        obj.UserInputState = newState
+        changedSig:_fire("UserInputState")
+        if propSigs.UserInputState then propSigs.UserInputState:_fire() end
+    end
+    return obj
+end
+
 -- ===== Instance System =====
 local DEFAULT_PROPS = {
-    ScreenGui = { Enabled = true, DisplayOrder = 0, IgnoreGuiInset = false, ResetOnSpawn = true },
+    ScreenGui = { Enabled = true, DisplayOrder = 0, IgnoreGuiInset = false, ResetOnSpawn = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling },
     Frame = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0, Active = false,
         Size = UDim2.new(0, 100, 0, 100), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53), AutomaticSize = Enum.AutomaticSize.None,
     },
     CanvasGroup = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = true, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = true, Rotation = 0, GroupTransparency = 0,
         Size = UDim2.new(0, 100, 0, 100), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53), AutomaticSize = Enum.AutomaticSize.None,
     },
     ScrollingFrame = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = true, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = true, Rotation = 0, Active = true,
         Size = UDim2.new(0, 200, 0, 200), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
-        CanvasSize = UDim2.new(0, 0, 2, 0), ScrollingDirection = Enum.ScrollingDirection.Y,
+        CanvasSize = UDim2.new(0, 0, 2, 0), CanvasPosition = Vector2.new(0, 0), ScrollingDirection = Enum.ScrollingDirection.Y,
         AutomaticCanvasSize = Enum.AutomaticSize.None, AutomaticSize = Enum.AutomaticSize.None,
         BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53), ScrollBarThickness = 6,
@@ -346,7 +475,7 @@ local DEFAULT_PROPS = {
         AutomaticSize = Enum.AutomaticSize.None,
     },
     TextButton = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0, Active = true,
         Size = UDim2.new(0, 200, 0, 50), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = Color3.fromRGB(163, 162, 165), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53),
@@ -356,13 +485,13 @@ local DEFAULT_PROPS = {
         AutomaticSize = Enum.AutomaticSize.None,
     },
     TextBox = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0, Active = true,
         Size = UDim2.new(0, 200, 0, 40), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53),
         Text = "", PlaceholderText = "Nhập văn bản...", TextColor3 = Color3.fromRGB(27, 42, 53),
         PlaceholderColor3 = Color3.fromRGB(178, 178, 178), TextTransparency = 0,
-        TextSize = 14, TextScaled = false, TextWrapped = false, ClearTextOnFocus = false,
+        TextSize = 14, TextScaled = false, TextWrapped = false, RichText = false, ClearTextOnFocus = false,
         Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
         AutomaticSize = Enum.AutomaticSize.None,
     },
@@ -375,7 +504,7 @@ local DEFAULT_PROPS = {
         AutomaticSize = Enum.AutomaticSize.None,
     },
     ImageButton = {
-        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0,
+        Visible = true, ZIndex = 1, LayoutOrder = 0, ClipsDescendants = false, Rotation = 0, Active = true,
         Size = UDim2.new(0, 100, 0, 100), Position = UDim2.new(0, 0, 0, 0), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0,
         BorderSizePixel = 0, BorderColor3 = Color3.fromRGB(27, 42, 53),
@@ -383,16 +512,16 @@ local DEFAULT_PROPS = {
         AutomaticSize = Enum.AutomaticSize.None,
     },
     UICorner = { CornerRadius = UDim.new(0, 8) },
-    UIStroke = { Color = Color3.fromRGB(0, 0, 0), Thickness = 1, Transparency = 0, Enabled = true },
+    UIStroke = { Color = Color3.fromRGB(0, 0, 0), Thickness = 1, Transparency = 0, Enabled = true, ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual },
     UIPadding = {
         PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 0),
         PaddingLeft = UDim.new(0, 0), PaddingRight = UDim.new(0, 0),
     },
-    UIGradient = { Color = ColorSequence.new(Color3.new(1, 1, 1)), Rotation = 0, Enabled = true },
+    UIGradient = { Color = ColorSequence.new(Color3.new(1, 1, 1)), Rotation = 0, Enabled = true, Offset = Vector2.new(0, 0) },
     UIListLayout = {
         FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, 0),
         HorizontalAlignment = Enum.HorizontalAlignment.Left, VerticalAlignment = Enum.VerticalAlignment.Top,
-        SortOrder = Enum.SortOrder.LayoutOrder,
+        SortOrder = Enum.SortOrder.LayoutOrder, Wraps = false,
     },
     UIGridLayout = {
         CellSize = UDim2.new(0, 100, 0, 100), CellPadding = UDim2.new(0, 5, 0, 5),
@@ -400,6 +529,8 @@ local DEFAULT_PROPS = {
         SortOrder = Enum.SortOrder.LayoutOrder,
     },
     UIAspectRatioConstraint = { AspectRatio = 1 },
+    UISizeConstraint = { MinSize = Vector2.new(0, 0), MaxSize = Vector2.new(1e5, 1e5) },
+    UITextSizeConstraint = { MinTextSize = 1, MaxTextSize = 100 },
     UIScale = { Scale = 1 },
 }
 
@@ -408,8 +539,33 @@ local function shallowCopyVal(v)
     if v.__type == "UDim" then return UDim.new(v.Scale, v.Offset) end
     if v.__type == "UDim2" then return UDim2.new(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset) end
     if v.__type == "Vector2" then return Vector2.new(v.X, v.Y) end
+    if v.__type == "Vector3" then return Vector3.new(v.X, v.Y, v.Z) end
     if v.__type == "Color3" then return Color3.new(v.R, v.G, v.B) end
     return v
+end
+
+local function computeAbsoluteRect(inst, depth)
+    if (depth or 0) > 24 then return 0, 0, VIEWPORT_W, VIEWPORT_H end
+    local info = inst and inst.__internal
+    if not info then return 0, 0, VIEWPORT_W, VIEWPORT_H end
+    local cls = info.className
+    if cls == "ScreenGui" or cls == "CoreGui" or cls == "PlayerGui" or cls == "StarterGui" or cls == "Folder" then
+        return 0, 0, VIEWPORT_W, VIEWPORT_H
+    end
+    local parent = info.getParent()
+    local px, py, pw, ph = 0, 0, VIEWPORT_W, VIEWPORT_H
+    if parent then
+        px, py, pw, ph = computeAbsoluteRect(parent, (depth or 0) + 1)
+    end
+    local p = info.props
+    local s = p.Size
+    local pos = p.Position
+    local anc = p.AnchorPoint
+    local w = (s and s.__type == "UDim2") and (pw * s.X.Scale + s.X.Offset) or 100
+    local h = (s and s.__type == "UDim2") and (ph * s.Y.Scale + s.Y.Offset) or 100
+    local x = px + ((pos and pos.__type == "UDim2") and (pw * pos.X.Scale + pos.X.Offset) or 0) - w * ((anc and anc.X) or 0)
+    local y = py + ((pos and pos.__type == "UDim2") and (ph * pos.Y.Scale + pos.Y.Offset) or 0) - h * ((anc and anc.Y) or 0)
+    return x, y, math.max(0, w), math.max(0, h)
 end
 
 Instance = {}
@@ -426,24 +582,36 @@ createInstance = function(className, parent)
     end
 
     local children = {}
+    local attributes = {}
     local parentRef = nil
     local signals = {
         MouseButton1Click = createSignal(),
         MouseButton1Down = createSignal(),
         MouseButton1Up = createSignal(),
         MouseButton2Click = createSignal(),
+        MouseButton2Down = createSignal(),
+        MouseButton2Up = createSignal(),
         Activated = createSignal(),
         MouseEnter = createSignal(),
         MouseLeave = createSignal(),
+        MouseMoved = createSignal(),
         InputBegan = createSignal(),
+        InputChanged = createSignal(),
         InputEnded = createSignal(),
         FocusLost = createSignal(),
         Focused = createSignal(),
         Changed = createSignal(),
         ChildAdded = createSignal(),
         ChildRemoved = createSignal(),
+        DescendantAdded = createSignal(),
+        DescendantRemoving = createSignal(),
+        AncestryChanged = createSignal(),
+        Destroying = createSignal(),
+        SelectionGained = createSignal(),
+        SelectionLost = createSignal(),
     }
     local propSignals = {}
+    local attrSignals = {}
 
     local obj = {}
     local internal = {
@@ -490,6 +658,18 @@ createInstance = function(className, parent)
         end
         return nil
     end
+    function methods:FindFirstChildWhichIsA(cls, recursive)
+        for _, c in ipairs(children) do
+            if c:IsA(cls) then return c end
+        end
+        if recursive then
+            for _, c in ipairs(children) do
+                local found = c:FindFirstChildWhichIsA(cls, true)
+                if found then return found end
+            end
+        end
+        return nil
+    end
     function methods:WaitForChild(name)
         return methods:FindFirstChild(name) or createInstance("Folder", obj)
     end
@@ -501,7 +681,33 @@ createInstance = function(className, parent)
                 or className == "ImageLabel" or className == "ImageButton"
         end
         if cls == "GuiButton" then return className == "TextButton" or className == "ImageButton" end
+        if cls == "UILayout" or cls == "UIGridStyleLayout" then return className == "UIListLayout" or className == "UIGridLayout" end
         return false
+    end
+    function methods:IsDescendantOf(ancestor)
+        local cur = parentRef
+        while cur do
+            if cur == ancestor then return true end
+            cur = cur.Parent
+        end
+        return false
+    end
+    function methods:GetFullName()
+        return props.Name
+    end
+    function methods:GetAttribute(k) return attributes[k] end
+    function methods:SetAttribute(k, v)
+        attributes[k] = v
+        if attrSignals[k] then attrSignals[k]:_fire() end
+    end
+    function methods:GetAttributes()
+        local cp = {}
+        for k, v in pairs(attributes) do cp[k] = v end
+        return cp
+    end
+    function methods:GetAttributeChangedSignal(k)
+        if not attrSignals[k] then attrSignals[k] = createSignal() end
+        return attrSignals[k]
     end
     function methods:GetPropertyChangedSignal(propName)
         if not propSignals[propName] then propSignals[propName] = createSignal() end
@@ -513,6 +719,7 @@ createInstance = function(className, parent)
         end
     end
     function methods:Destroy()
+        signals.Destroying:_fire()
         obj.Parent = nil
         methods:ClearAllChildren()
         __nodesById[id] = nil
@@ -530,18 +737,18 @@ createInstance = function(className, parent)
     end
     function methods:TweenSize(endSize, _, _, _, _, cb)
         obj.Size = endSize
-        if type(cb) == "function" then cb(Enum.TweenStatus.Completed) end
+        if type(cb) == "function" then pcall(cb, Enum.TweenStatus.Completed) end
         return true
     end
     function methods:TweenPosition(endPos, _, _, _, _, cb)
         obj.Position = endPos
-        if type(cb) == "function" then cb(Enum.TweenStatus.Completed) end
+        if type(cb) == "function" then pcall(cb, Enum.TweenStatus.Completed) end
         return true
     end
     function methods:TweenSizeAndPosition(endSize, endPos, _, _, _, _, cb)
         obj.Size = endSize
         obj.Position = endPos
-        if type(cb) == "function" then cb(Enum.TweenStatus.Completed) end
+        if type(cb) == "function" then pcall(cb, Enum.TweenStatus.Completed) end
         return true
     end
     function methods:_detachChild(target)
@@ -563,12 +770,41 @@ createInstance = function(className, parent)
             if k == "__internal" then return internal end
             if k == "Parent" then return parentRef end
             if k == "AbsoluteSize" then
-                local s = props.Size
-                if s and s.__type == "UDim2" then return Vector2.new(s.X.Offset > 0 and s.X.Offset or 300, s.Y.Offset > 0 and s.Y.Offset or 200) end
-                return Vector2.new(390, 680)
+                local _, _, w, h = computeAbsoluteRect(obj, 0)
+                return Vector2.new(w, h)
             end
-            if k == "AbsolutePosition" then return Vector2.new(0, 0) end
-            if k == "AbsoluteContentSize" then return Vector2.new(300, 300) end
+            if k == "AbsolutePosition" then
+                local x, y = computeAbsoluteRect(obj, 0)
+                return Vector2.new(x, y)
+            end
+            if k == "TextBounds" then
+                local txt = tostring(props.Text or "")
+                local tsz = tonumber(props.TextSize) or 14
+                return Vector2.new(#txt * tsz * 0.56, tsz * 1.25)
+            end
+            if k == "AbsoluteContentSize" then
+                local totalW, totalH = 0, 0
+                local p = parentRef
+                if p and p.__internal then
+                    local padOff = (props.Padding and props.Padding.Offset) or 0
+                    local isHoriz = (tostring(props.FillDirection) == "Horizontal")
+                    local count = 0
+                    for _, c in ipairs(p.__internal.children) do
+                        if c ~= obj and c:IsA("GuiObject") and c.Visible ~= false then
+                            local _, _, cw, ch = computeAbsoluteRect(c, 0)
+                            if isHoriz then
+                                totalW += cw + (count > 0 and padOff or 0)
+                                if ch > totalH then totalH = ch end
+                            else
+                                totalH += ch + (count > 0 and padOff or 0)
+                                if cw > totalW then totalW = cw end
+                            end
+                            count += 1
+                        end
+                    end
+                end
+                return Vector2.new(totalW, totalH)
+            end
             if methods[k] then return methods[k] end
             if signals[k] then return signals[k] end
             if props[k] ~= nil then return props[k] end
@@ -588,6 +824,8 @@ createInstance = function(className, parent)
                     v:_attachChild(obj)
                 end
                 signals.Changed:_fire("Parent")
+                signals.AncestryChanged:_fire(obj, v)
+                if propSignals.Parent then propSignals.Parent:_fire() end
                 return
             end
             if k == "FontFace" and type(v) == "table" and v.Name then
@@ -610,19 +848,31 @@ function Instance.new(className, parent)
     return createInstance(className, parent)
 end
 
--- ===== Roblox Services (CoreGui, PlayerGui, TweenService, UserInputService, RunService) =====
+-- ===== Roblox Services =====
 local CoreGui = createInstance("CoreGui")
 CoreGui.Name = "CoreGui"
 local PlayerGui = createInstance("PlayerGui")
 PlayerGui.Name = "PlayerGui"
 local StarterGui = createInstance("StarterGui")
 StarterGui.Name = "StarterGui"
+function StarterGui:SetCore() end
+function StarterGui:SetCoreGuiEnabled() end
 
 local LocalPlayer = createInstance("Player")
 LocalPlayer.Name = "LocalPlayer"
 LocalPlayer.DisplayName = "LocalPlayer"
 LocalPlayer.UserId = 1000001
 PlayerGui.Parent = LocalPlayer
+function LocalPlayer:GetMouse()
+    return {
+        X = __lastMouseX,
+        Y = __lastMouseY,
+        Button1Down = createSignal(),
+        Button1Up = createSignal(),
+        Move = createSignal(),
+        Idle = createSignal(),
+    }
+end
 
 local PlayersService = createInstance("Players")
 PlayersService.LocalPlayer = LocalPlayer
@@ -635,7 +885,7 @@ local TweenService = {
         function tween:Play()
             if target and type(goals) == "table" then
                 for k, v in pairs(goals) do
-                    target[k] = v
+                    pcall(function() target[k] = v end)
                 end
             end
             tween.PlaybackState = Enum.PlaybackState.Completed
@@ -645,15 +895,22 @@ local TweenService = {
         function tween:Pause() tween.PlaybackState = Enum.PlaybackState.Paused end
         return tween
     end,
+    GetValue = function(_, alpha) return alpha or 0 end,
 }
 
 local UserInputService = {
     TouchEnabled = true,
+    MouseEnabled = true,
     KeyboardEnabled = false,
     InputBegan = createSignal(),
     InputEnded = createSignal(),
     InputChanged = createSignal(),
-    GetMouseLocation = function() return Vector2.new(0, 0) end,
+    WindowFocused = createSignal(),
+    WindowFocusReleased = createSignal(),
+    GetMouseLocation = function() return Vector2.new(__lastMouseX, __lastMouseY) end,
+    GetLastInputType = function() return Enum.UserInputType.Touch end,
+    IsKeyDown = function() return false end,
+    IsMouseButtonPressed = function() return false end,
 }
 
 local RunService = {
@@ -661,7 +918,37 @@ local RunService = {
     RenderStepped = createSignal(),
     Stepped = createSignal(),
     IsClient = function() return true end,
+    IsServer = function() return false end,
     IsStudio = function() return true end,
+    BindToRenderStep = function() end,
+    UnbindFromRenderStep = function() end,
+}
+
+local CurrentCamera = createInstance("Camera")
+CurrentCamera.Name = "Camera"
+CurrentCamera.ViewportSize = Vector2.new(VIEWPORT_W, VIEWPORT_H)
+CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+
+local WorkspaceService = createInstance("Workspace")
+WorkspaceService.CurrentCamera = CurrentCamera
+
+local TextService = {
+    GetTextSize = function(_, text, fontSize, _, frameSize)
+        local s = tostring(text or "")
+        local sz = tonumber(fontSize) or 14
+        local maxW = (type(frameSize) == "table" and frameSize.X and frameSize.X > 0) and frameSize.X or 10000
+        local rawW = #s * sz * 0.56
+        if rawW <= maxW then
+            return Vector2.new(rawW, sz * 1.25)
+        end
+        local lines = math.ceil(rawW / math.max(1, maxW))
+        return Vector2.new(maxW, lines * sz * 1.25)
+    end,
+}
+
+local GuiService = {
+    GetGuiInset = function() return Vector2.new(0, 0), Vector2.new(0, 0) end,
+    SelectedObject = nil,
 }
 
 local Services = {
@@ -671,9 +958,13 @@ local Services = {
     TweenService = TweenService,
     UserInputService = UserInputService,
     RunService = RunService,
-    Workspace = createInstance("Workspace"),
+    TextService = TextService,
+    GuiService = GuiService,
+    Workspace = WorkspaceService,
     ReplicatedStorage = createInstance("ReplicatedStorage"),
     Lighting = createInstance("Lighting"),
+    SoundService = createInstance("SoundService"),
+    ContextActionService = { BindAction = function() end, UnbindAction = function() end },
     HttpService = {
         GenerateGUID = function() return "00000000-0000-4000-8000-000000000001" end,
         JSONEncode = function() return "{}" end,
@@ -685,7 +976,7 @@ game = setmetatable({
     CoreGui = CoreGui,
     Players = PlayersService,
     StarterGui = StarterGui,
-    Workspace = Services.Workspace,
+    Workspace = WorkspaceService,
     ReplicatedStorage = Services.ReplicatedStorage,
     PlaceId = 1,
     GameId = 1,
@@ -702,12 +993,14 @@ game = setmetatable({
     end,
 })
 Game = game
-workspace = Services.Workspace
-Workspace = workspace
+workspace = WorkspaceService
+Workspace = WorkspaceService
 script = createInstance("LocalScript")
 gethui = function() return CoreGui end
 cloneref = function(x) return x end
 syn = { protect_gui = function() end }
+setclipboard = function() end
+identifyexecutor = function() return "Luau Studio iOS" end
 
 task = {
     wait = function(t) return t or 0.016 end,
@@ -726,7 +1019,20 @@ wait = task.wait
 spawn = task.spawn
 delay = task.delay
 
--- ===== JSON Serializer cho cây GUI gửi sang SwiftUI =====
+-- Đẩy nhịp RunService để các hiệu ứng spring/animation cập nhật vào trạng thái đích
+function __STEP_RUNTIME(frames)
+    local count = frames or 12
+    local t0 = tick()
+    for i = 1, count do
+        if tick() - t0 > 0.12 then break end
+        local dt = 1 / 30
+        RunService.RenderStepped:_fire(dt)
+        RunService.Heartbeat:_fire(dt)
+        RunService.Stepped:_fire(i * dt, dt)
+    end
+end
+
+-- ===== JSON Serializer =====
 local function jsonEscape(str)
     local s = tostring(str or "")
     s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
@@ -858,10 +1164,10 @@ local function serializeNode(inst, depth)
     end
 
     local isVisible = (cls == "ScreenGui") and (p.Enabled ~= false) or (p.Visible ~= false)
-    local isClickable = (cls == "TextButton" or cls == "ImageButton")
-        or info.signals.MouseButton1Click:_hasListeners()
-        or info.signals.Activated:_hasListeners()
-        or info.signals.InputBegan:_hasListeners()
+    local isButton = (cls == "TextButton" or cls == "ImageButton")
+    local hasExplicitClick = info.signals.MouseButton1Click:_hasListeners() or info.signals.Activated:_hasListeners()
+    local isFullScreenOverlay = (type(p.Size) == "table" and p.Size.__type == "UDim2" and p.Size.X.Scale >= 0.95 and p.Size.Y.Scale >= 0.95 and safeNum(p.BackgroundTransparency, 0) >= 0.95)
+    local isClickable = isButton or hasExplicitClick or (info.signals.InputBegan:_hasListeners() and not isFullScreenOverlay)
 
     local fields = {
         '"id":' .. tostring(info.id),
@@ -886,6 +1192,7 @@ local function serializeNode(inst, depth)
         '"textSize":' .. string.format("%.2f", safeNum(p.TextSize, 14)),
         '"textScaled":' .. (p.TextScaled and "true" or "false"),
         '"textWrapped":' .. (p.TextWrapped and "true" or "false"),
+        '"richText":' .. (p.RichText and "true" or "false"),
         '"font":' .. jsonEscape(enumName(p.Font, "SourceSans")),
         '"textXAlign":' .. jsonEscape(enumName(p.TextXAlignment, "Center")),
         '"textYAlign":' .. jsonEscape(enumName(p.TextYAlignment, "Center")),
@@ -924,7 +1231,6 @@ function __COLLECT_ROOT_SCREENS()
     addFrom(PlayerGui)
     addFrom(CoreGui)
     addFrom(StarterGui)
-    -- Nếu người dùng tạo ScreenGui nhưng quên gán .Parent, vẫn tự hiển thị giúp xem nhanh
     if #roots == 0 then
         for _, inst in pairs(__nodesById) do
             local ci = inst.__internal
@@ -957,21 +1263,38 @@ function __SERIALIZE_GUI_JSON()
     return '{"screens":[' .. table.concat(arr, ",") .. ']}'
 end
 
+local function parseTapCoords(inst, argStr)
+    local ax, ay, aw, ah = computeAbsoluteRect(inst, 0)
+    local lx, ly = string.match(tostring(argStr or ""), "([%-%d%.]+),([%-%d%.]+)")
+    local px = ax + (tonumber(lx) or (aw * 0.5))
+    local py = ay + (tonumber(ly) or (ah * 0.5))
+    __lastMouseX, __lastMouseY = px, py
+    return px, py
+end
+
 function __FIRE_GUI_EVENT(nodeId, eventName, argStr)
     local inst = __nodesById[nodeId]
     if not inst or not inst.__internal then return end
     local sigs = inst.__internal.signals
     if eventName == "click" then
-        sigs.MouseButton1Down:_fire(0, 0)
+        local px, py = parseTapCoords(inst, argStr)
+        local inp = makeInputObject(Enum.UserInputType.MouseButton1, Enum.UserInputState.Begin, px, py, 0, 0)
+        sigs.MouseButton1Down:_fire(px, py)
+        sigs.InputBegan:_fire(inp, false)
+        UserInputService.InputBegan:_fire(inp, false)
         sigs.MouseButton1Click:_fire()
-        sigs.Activated:_fire({ UserInputType = Enum.UserInputType.Touch }, 1)
-        sigs.InputBegan:_fire({ UserInputType = Enum.UserInputType.Touch, KeyCode = Enum.KeyCode.Unknown }, false)
-        sigs.MouseButton1Up:_fire(0, 0)
+        sigs.Activated:_fire(inp, 1)
+        inp:_setState(Enum.UserInputState.End)
+        sigs.MouseButton1Up:_fire(px, py)
+        sigs.InputEnded:_fire(inp, false)
+        UserInputService.InputEnded:_fire(inp, false)
+        __STEP_RUNTIME(16)
     elseif eventName == "text_changed" then
         inst.Text = argStr or ""
     elseif eventName == "focus_lost" then
         inst.Text = argStr or ""
         sigs.FocusLost:_fire(true)
+        __STEP_RUNTIME(12)
     end
 end
 )LUAU";
@@ -1041,7 +1364,6 @@ void *luau_session_create(const char *source_utf8, int32_t timeout_ms, LuauRunRe
     cb->userdata = session;
     cb->interrupt = luau_interrupt;
 
-    // 1. Nạp thư viện giả lập Roblox GUI vào môi trường thread có thể ghi
     std::string shimErr;
     if (!load_and_call_chunk(L, kRobloxGuiShim, "@roblox_gui_shim", shimErr)) {
         res.elapsed_ms = static_cast<double>(now_ms() - session->start_ms);
@@ -1052,7 +1374,6 @@ void *luau_session_create(const char *source_utf8, int32_t timeout_ms, LuauRunRe
         return nullptr;
     }
 
-    // 2. Chạy mã nguồn Luau của người dùng
     session->start_ms = now_ms();
     int topBefore = lua_gettop(L);
     std::string userErr;
@@ -1074,6 +1395,17 @@ void *luau_session_create(const char *source_utf8, int32_t timeout_ms, LuauRunRe
             append_output(session, retLine);
         }
         lua_settop(L, topBefore);
+
+        // Chạy vài nhịp RenderStepped/Heartbeat để GUI dùng spring mở ra đúng vị trí
+        session->start_ms = now_ms();
+        session->max_time_ms = 1000;
+        lua_getglobal(L, "__STEP_RUNTIME");
+        if (lua_isfunction(L, -1)) {
+            lua_pushinteger(L, 18);
+            lua_pcall(L, 1, 0, 0);
+        }
+        lua_settop(L, topBefore);
+
         res.success = 1;
         res.error_message = dup_cstr("");
     } else {
@@ -1082,7 +1414,6 @@ void *luau_session_create(const char *source_utf8, int32_t timeout_ms, LuauRunRe
         res.error_message = dup_cstr(userErr);
     }
 
-    // 3. Kiểm tra xem script có tạo giao diện GUI nào không
     lua_getglobal(L, "__HAS_GUI");
     if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == 0) {
         res.has_gui = lua_toboolean(L, -1) ? 1 : 0;
@@ -1100,6 +1431,7 @@ const char *luau_session_get_gui_json(void *session_ptr) {
 
     lua_State *L = session->L;
     session->start_ms = now_ms();
+    session->max_time_ms = 3000;
     session->timed_out = false;
     int top = lua_gettop(L);
 
