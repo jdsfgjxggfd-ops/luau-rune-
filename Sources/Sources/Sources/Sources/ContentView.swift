@@ -13,9 +13,7 @@ private struct LuauTextDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.plainText] }
     var text: String
 
-    init(text: String = "") {
-        self.text = text
-    }
+    init(text: String = "") { self.text = text }
 
     init(configuration: ReadConfiguration) throws {
         if let data = configuration.file.regularFileContents,
@@ -33,85 +31,272 @@ private struct LuauTextDocument: FileDocument {
 
 private struct LuauExecutionOutput: Sendable {
     let success: Bool
+    let hasGui: Bool
     let elapsedMs: Double
     let output: String
     let errorMessage: String
 }
 
+/// Quản lý phiên Luau VM an toàn luồng (giữ máy ảo sống để nhận click từ GUI)
+private final class LuauVMController: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.luaustudio.vm.serial")
+    private var sessionPtr: UnsafeMutableRawPointer?
+
+    deinit {
+        let ptr = sessionPtr
+        if let ptr { luau_session_destroy(ptr) }
+    }
+
+    func run(code: String, timeoutMs: Int32) async -> (LuauExecutionOutput, RbxGuiSnapshot) {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if let old = self.sessionPtr {
+                    luau_session_destroy(old)
+                    self.sessionPtr = nil
+                }
+
+                var rawRes = LuauRunResult(success: 0, has_gui: 0, elapsed_ms: 0, output: nil, error_message: nil)
+                let newPtr = code.withCString { cStr in
+                    luau_session_create(cStr, timeoutMs, &rawRes)
+                }
+                self.sessionPtr = newPtr
+
+                let outStr = rawRes.output.map { String(cString: $0) } ?? ""
+                let errStr = rawRes.error_message.map { String(cString: $0) } ?? ""
+                let exec = LuauExecutionOutput(
+                    success: rawRes.success != 0,
+                    hasGui: rawRes.has_gui != 0,
+                    elapsedMs: rawRes.elapsed_ms,
+                    output: outStr,
+                    errorMessage: errStr
+                )
+                free_luau_result(rawRes)
+
+                let snapshot = self.fetchSnapshotLocked()
+                continuation.resume(returning: (exec, snapshot))
+            }
+        }
+    }
+
+    func fireEvent(nodeId: Int32, eventName: String, arg: String) async -> (LuauExecutionOutput, RbxGuiSnapshot) {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let ptr = self.sessionPtr else {
+                    continuation.resume(returning: (
+                        LuauExecutionOutput(success: false, hasGui: false, elapsedMs: 0, output: "", errorMessage: "Phiên VM chưa chạy."),
+                        RbxGuiSnapshot(screens: [])
+                    ))
+                    return
+                }
+
+                let rawRes = eventName.withCString { evPtr in
+                    arg.withCString { argPtr in
+                        luau_session_fire_event(ptr, nodeId, evPtr, argPtr, 3000)
+                    }
+                }
+
+                let outStr = rawRes.output.map { String(cString: $0) } ?? ""
+                let errStr = rawRes.error_message.map { String(cString: $0) } ?? ""
+                let exec = LuauExecutionOutput(
+                    success: rawRes.success != 0,
+                    hasGui: rawRes.has_gui != 0,
+                    elapsedMs: rawRes.elapsed_ms,
+                    output: outStr,
+                    errorMessage: errStr
+                )
+                free_luau_result(rawRes)
+
+                let snapshot = self.fetchSnapshotLocked()
+                continuation.resume(returning: (exec, snapshot))
+            }
+        }
+    }
+
+    private func fetchSnapshotLocked() -> RbxGuiSnapshot {
+        guard let ptr = sessionPtr,
+              let jsonPtr = luau_session_get_gui_json(ptr) else {
+            return RbxGuiSnapshot(screens: [])
+        }
+        defer { free_luau_cstr(jsonPtr) }
+        let jsonStr = String(cString: jsonPtr)
+        guard let data = jsonStr.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(RbxGuiSnapshot.self, from: data) else {
+            return RbxGuiSnapshot(screens: [])
+        }
+        return decoded
+    }
+}
+
 private enum LuauSamples {
     static let all: [(title: String, code: String)] = [
         (
-            "Luau chuẩn (Types + Interpolation)",
+            "Mẫu Roblox Hub GUI (Bấm tương tác thật)",
             """
-            -- Kiểm tra cú pháp đặc trưng của Luau
-            type PlayerStats = {
-                name: string,
-                level: number,
-                gold: number,
-            }
+            local Players = game:GetService("Players")
+            local TweenService = game:GetService("TweenService")
 
-            local player: PlayerStats = {
-                name = "Nguyen",
-                level = 10,
-                gold = 1_500,
-            }
+            local screenGui = Instance.new("ScreenGui")
+            screenGui.Name = "DemoHubUI"
+            screenGui.Parent = Players.LocalPlayer.PlayerGui
 
-            player.gold += 250
-            local rank = if player.level >= 10 then "Pro" else "Newbie"
+            -- Khung chính giữa màn hình
+            local main = Instance.new("Frame")
+            main.Size = UDim2.new(0, 330, 0, 380)
+            main.Position = UDim2.new(0.5, 0, 0.5, 0)
+            main.AnchorPoint = Vector2.new(0.5, 0.5)
+            main.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+            main.Parent = screenGui
 
-            print(`Xin chào {player.name}! Hạng: {rank} | Vàng: {player.gold}`)
+            local mainCorner = Instance.new("UICorner", main)
+            mainCorner.CornerRadius = UDim.new(0, 14)
 
-            -- Vòng lặp tổng quát (Generalized Iteration) không cần pairs/ipairs
-            local items = { "Kiếm", "Khiên", "Bình máu" }
-            for i, item in items do
-                if i == 2 then
-                    continue
-                end
-                print(`[{i}] Trang bị: {item}`)
+            local mainStroke = Instance.new("UIStroke", main)
+            mainStroke.Color = Color3.fromRGB(70, 130, 255)
+            mainStroke.Thickness = 1.5
+
+            -- Thanh tiêu đề có Gradient
+            local header = Instance.new("Frame", main)
+            header.Size = UDim2.new(1, 0, 0, 48)
+            header.BackgroundColor3 = Color3.fromRGB(35, 95, 220)
+            Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+            local grad = Instance.new("UIGradient", header)
+            grad.Color = ColorSequence.new(Color3.fromRGB(56, 128, 255), Color3.fromRGB(122, 68, 245))
+            grad.Rotation = 35
+
+            local title = Instance.new("TextLabel", header)
+            title.Size = UDim2.new(1, -56, 1, 0)
+            title.Position = UDim2.new(0, 14, 0, 0)
+            title.BackgroundTransparency = 1
+            title.Text = "Luau Studio • Hub Preview"
+            title.TextColor3 = Color3.fromRGB(255, 255, 255)
+            title.Font = Enum.Font.GothamBold
+            title.TextSize = 16
+            title.TextXAlignment = Enum.TextXAlignment.Left
+
+            -- Nút đóng / mở gọn
+            local closeBtn = Instance.new("TextButton", header)
+            closeBtn.Size = UDim2.new(0, 30, 0, 30)
+            closeBtn.Position = UDim2.new(1, -10, 0.5, 0)
+            closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+            closeBtn.BackgroundColor3 = Color3.fromRGB(235, 75, 85)
+            closeBtn.Text = "X"
+            closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            closeBtn.Font = Enum.Font.GothamBold
+            closeBtn.TextSize = 14
+            Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+            -- Vùng cuộn chứa các nút tính năng
+            local scroll = Instance.new("ScrollingFrame", main)
+            scroll.Size = UDim2.new(1, -20, 1, -104)
+            scroll.Position = UDim2.new(0, 10, 0, 56)
+            scroll.BackgroundTransparency = 1
+            scroll.CanvasSize = UDim2.new(0, 0, 0, 320)
+
+            local list = Instance.new("UIListLayout", scroll)
+            list.Padding = UDim.new(0, 10)
+            list.SortOrder = Enum.SortOrder.LayoutOrder
+
+            local statusLabel = Instance.new("TextLabel", main)
+            statusLabel.Size = UDim2.new(1, -20, 0, 34)
+            statusLabel.Position = UDim2.new(0, 10, 1, -42)
+            statusLabel.BackgroundColor3 = Color3.fromRGB(30, 34, 46)
+            statusLabel.Text = "Trạng thái: Sẵn sàng (thử bấm các nút!)"
+            statusLabel.TextColor3 = Color3.fromRGB(160, 220, 255)
+            statusLabel.Font = Enum.Font.GothamMedium
+            statusLabel.TextSize = 12
+            Instance.new("UICorner", statusLabel).CornerRadius = UDim.new(0, 8)
+
+            local function addToggle(labelText: string, order: number)
+                local enabled = false
+                local row = Instance.new("TextButton", scroll)
+                row.Size = UDim2.new(1, 0, 0, 44)
+                row.LayoutOrder = order
+                row.BackgroundColor3 = Color3.fromRGB(34, 38, 52)
+                row.Text = `  {labelText}: TẮT`
+                row.TextColor3 = Color3.fromRGB(235, 240, 250)
+                row.Font = Enum.Font.GothamSemibold
+                row.TextSize = 14
+                row.TextXAlignment = Enum.TextXAlignment.Left
+                Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+                local badge = Instance.new("Frame", row)
+                badge.Size = UDim2.new(0, 42, 0, 22)
+                badge.Position = UDim2.new(1, -12, 0.5, 0)
+                badge.AnchorPoint = Vector2.new(1, 0.5)
+                badge.BackgroundColor3 = Color3.fromRGB(80, 85, 100)
+                Instance.new("UICorner", badge).CornerRadius = UDim.new(1, 0)
+
+                row.MouseButton1Click:Connect(function()
+                    enabled = not enabled
+                    row.Text = if enabled then `  {labelText}: BẬT` else `  {labelText}: TẮT`
+                    TweenService:Create(badge, TweenInfo.new(0.2), {
+                        BackgroundColor3 = if enabled then Color3.fromRGB(46, 204, 113) else Color3.fromRGB(80, 85, 100)
+                    }):Play()
+                    statusLabel.Text = `{labelText} -> {if enabled then "ĐÃ BẬT" else "ĐÃ TẮT"}`
+                    print(statusLabel.Text)
+                end)
             end
 
-            return "Hoàn tất Luau!"
+            addToggle("Auto Farm Level", 1)
+            addToggle("ESP Player", 2)
+            addToggle("Fast Attack", 3)
+
+            -- Ô nhập tốc độ
+            local speedBox = Instance.new("TextBox", scroll)
+            speedBox.Size = UDim2.new(1, 0, 0, 40)
+            speedBox.LayoutOrder = 4
+            speedBox.BackgroundColor3 = Color3.fromRGB(28, 31, 43)
+            speedBox.PlaceholderText = "Nhập tốc độ chạy (vd: 50)..."
+            speedBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+            speedBox.Font = Enum.Font.Gotham
+            speedBox.TextSize = 13
+            Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 10)
+            local boxPad = Instance.new("UIPadding", speedBox)
+            boxPad.PaddingLeft = UDim.new(0, 12)
+
+            speedBox.FocusLost:Connect(function()
+                statusLabel.Text = `Đã đặt tốc độ: {speedBox.Text}`
+                print(statusLabel.Text)
+            end)
+
+            local clicks = 0
+            local actionBtn = Instance.new("TextButton", scroll)
+            actionBtn.Size = UDim2.new(1, 0, 0, 44)
+            actionBtn.LayoutOrder = 5
+            actionBtn.BackgroundColor3 = Color3.fromRGB(66, 133, 244)
+            actionBtn.Text = "Test Click (0 lần)"
+            actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            actionBtn.Font = Enum.Font.GothamBold
+            actionBtn.TextSize = 14
+            Instance.new("UICorner", actionBtn).CornerRadius = UDim.new(0, 10)
+
+            actionBtn.MouseButton1Click:Connect(function()
+                clicks += 1
+                actionBtn.Text = `Test Click ({clicks} lần)`
+                statusLabel.Text = `Bạn vừa bấm nút lần thứ {clicks}`
+                print(`Click #{clicks}`)
+            end)
+
+            closeBtn.MouseButton1Click:Connect(function()
+                scroll.Visible = not scroll.Visible
+                closeBtn.Text = if scroll.Visible then "X" else "+"
+                main.Size = if scroll.Visible then UDim2.new(0, 330, 0, 380) else UDim2.new(0, 330, 0, 96)
+            end)
+
+            print("Đã khởi tạo DemoHubUI thành công!")
             """
         ),
         (
-            "Buffer & Bit32 (Luau Native)",
+            "Luau thuần (Types + Buffer)",
             """
-            -- Thử nghiệm thư viện buffer và bit32 gốc của Luau
             local b = buffer.create(16)
-            buffer.writeu32(b, 0, 0xDEADBEEF)
+            buffer.writeu32(b, 0, 0xCAFEBABE)
             buffer.writestring(b, 4, "Luau iOS!")
 
-            local num = buffer.readu32(b, 0)
-            local text = buffer.readstring(b, 4, 9)
-
-            print(string.format("Hex đọc từ buffer: 0x%X", num))
-            print("Chuỗi trong buffer:", text)
-            print("bit32.bxor(0b1100, 0b1010) =", bit32.bxor(0b1100, 0b1010))
-            """
-        ),
-        (
-            "Tính Fibonacci & Benchmark",
-            """
-            local function fib(n: number): number
-                if n <= 1 then
-                    return n
-                end
-                local a, b = 0, 1
-                for _ = 2, n do
-                    a, b = b, a + b
-                end
-                return b
-            end
-
-            local t0 = os.clock()
-            local total = 0
-            for i = 1, 50 do
-                total += fib(i)
-            end
-            local dt = (os.clock() - t0) * 1000
-
-            print(`fib(50) = {fib(50)}`)
-            print(string.format("Thời gian tính: %.3f ms", dt))
+            print(string.format("Hex: 0x%X", buffer.readu32(b, 0)))
+            print("Chuỗi:", buffer.readstring(b, 4, 9))
+            return "OK"
             """
         )
     ]
@@ -120,11 +305,14 @@ private enum LuauSamples {
 struct ContentView: View {
     @State private var selectedTab = 0
     @State private var code: String = LuauSamples.all[0].code
-    @State private var currentFileName = "main.luau"
+    @State private var currentFileName = "hub_gui.luau"
     @State private var timeoutSeconds = 5
 
     @State private var isRunning = false
     @State private var execOutput: LuauExecutionOutput?
+    @State private var guiSnapshot = RbxGuiSnapshot(screens: [])
+    @State private var backdrop: RbxBackdropStyle = .robloxDark
+    @State private var showFullscreenGui = false
 
     @State private var savedFiles: [SavedLuauFile] = []
     @State private var showSaveAlert = false
@@ -134,22 +322,31 @@ struct ContentView: View {
     @State private var exportDoc = LuauTextDocument()
     @State private var toastText: String?
 
-    private let storageKey = "luau_studio_saved_files_v1"
-    private let quickTokens = ["local ", "function ", "end", "if ", "then", "else", "+=", "->", "\"\"", "{}", "()", "`{}`"]
+    @State private var vmController = LuauVMController()
+
+    private let storageKey = "luau_studio_saved_files_v2"
+    private let quickTokens = ["local ", "Instance.new(\"\")", "UDim2.new()", "Color3.fromRGB()", "function ", "end", "+=", "`{}`"]
 
     var body: some View {
         TabView(selection: $selectedTab) {
             editorTab
                 .tabItem {
-                    Label("Chạy Luau", systemImage: "play.square.fill")
+                    Label("Code Luau", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 .tag(0)
+
+            guiPreviewTab
+                .tabItem {
+                    Label("Xem GUI", systemImage: "macwindow")
+                }
+                .badge(guiSnapshot.screens.isEmpty ? nil : "\(guiSnapshot.screens.count)")
+                .tag(1)
 
             filesTab
                 .tabItem {
                     Label("Tệp đã lưu", systemImage: "folder.fill")
                 }
-                .tag(1)
+                .tag(2)
         }
         .overlay(alignment: .top) {
             if let toast = toastText {
@@ -164,6 +361,9 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: toastText)
         .onAppear(perform: loadFiles)
+        .fullScreenCover(isPresented: $showFullscreenGui) {
+            fullscreenGuiOverlay
+        }
         .fileExporter(
             isPresented: $showExporter,
             document: exportDoc,
@@ -189,18 +389,17 @@ struct ContentView: View {
             }
         }
         .alert("Lưu tệp Luau", isPresented: $showSaveAlert) {
-            TextField("Tên tệp (vd: test.luau)", text: $newFileName)
+            TextField("Tên tệp (vd: gui.luau)", text: $newFileName)
             Button("Hủy", role: .cancel) {}
             Button("Lưu") { saveCurrentScript() }
         }
     }
 
-    // MARK: - Tab 1: Editor & Console
+    // MARK: - Tab 1: Code Editor
 
     private var editorTab: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // Thanh công cụ nhanh
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(quickTokens, id: \.self) { token in
@@ -216,7 +415,6 @@ struct ContentView: View {
                     .padding(.horizontal)
                 }
 
-                // Khung soạn thảo Luau
                 TextEditor(text: $code)
                     .font(.system(size: 13, design: .monospaced))
                     .autocorrectionDisabled()
@@ -229,11 +427,10 @@ struct ContentView: View {
                     )
                     .padding(.horizontal)
 
-                // Hàng nút chạy + giới hạn thời gian
                 HStack(spacing: 10) {
                     Button {
                         hideKeyboard()
-                        runLuau()
+                        runLuau(autoOpenGui: true)
                     } label: {
                         HStack(spacing: 8) {
                             if isRunning {
@@ -241,7 +438,7 @@ struct ContentView: View {
                                 Text("Đang chạy...")
                             } else {
                                 Image(systemName: "play.fill")
-                                Text("Chạy Luau")
+                                Text("Chạy & Xem GUI")
                             }
                         }
                         .font(.headline)
@@ -254,8 +451,8 @@ struct ContentView: View {
                     .disabled(isRunning)
 
                     Menu {
-                        Picker("Giới hạn thời gian", selection: $timeoutSeconds) {
-                            Text("2 giây").tag(2)
+                        Picker("Giới hạn", selection: $timeoutSeconds) {
+                            Text("3 giây").tag(3)
                             Text("5 giây").tag(5)
                             Text("10 giây").tag(10)
                         }
@@ -269,7 +466,6 @@ struct ContentView: View {
                 }
                 .padding(.horizontal)
 
-                // Khu vực Console Output
                 consoleSection
                     .padding(.horizontal)
                     .padding(.bottom, 8)
@@ -287,9 +483,7 @@ struct ContentView: View {
                             }
                         }
                         Divider()
-                        Button {
-                            showImporter = true
-                        } label: {
+                        Button { showImporter = true } label: {
                             Label("Mở file .luau từ máy", systemImage: "doc.badge.plus")
                         }
                         Button {
@@ -311,15 +505,119 @@ struct ContentView: View {
                         Image(systemName: "square.and.arrow.down")
                     }
 
-                    Button {
-                        hideKeyboard()
-                    } label: {
+                    Button { hideKeyboard() } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
                     }
                 }
             }
         }
     }
+
+    // MARK: - Tab 2: Interactive Roblox GUI Preview
+
+    private var guiPreviewTab: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Picker("Nền", selection: $backdrop) {
+                        ForEach(RbxBackdropStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Button {
+                        showFullscreenGui = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(8)
+                            .background(Color.blue.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .disabled(guiSnapshot.screens.isEmpty)
+                }
+                .padding(.horizontal)
+
+                if guiSnapshot.screens.isEmpty {
+                    ContentUnavailableView(
+                        "Chưa có giao diện GUI",
+                        systemImage: "macwindow.badge.plus",
+                        description: Text("Chạy một đoạn code Luau tạo ScreenGui / Frame ở tab Code Luau để dựng giao diện tại đây.")
+                    )
+                    .frame(maxHeight: .infinity)
+                } else {
+                    RobloxGuiViewport(
+                        snapshot: guiSnapshot,
+                        backdrop: backdrop,
+                        onEvent: handleGuiInteraction
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.gray.opacity(0.3), lineWidth: 1)
+                    )
+                    .padding(.horizontal)
+                }
+
+                // Thanh log mini hiển thị kết quả print() ngay khi bấm nút GUI
+                if let out = execOutput {
+                    let latestLine = (!out.errorMessage.isEmpty ? out.errorMessage : out.output)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .components(separatedBy: .newlines)
+                        .last ?? ""
+                    if !latestLine.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: out.success ? "terminal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(out.success ? .green : .red)
+                            Text(latestLine)
+                                .font(.system(.caption, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal)
+                        .padding(.bottom, 6)
+                    }
+                }
+            }
+            .navigationTitle("Roblox GUI Preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        runLuau(autoOpenGui: false)
+                    } label: {
+                        Label("Chạy lại", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(isRunning)
+                }
+            }
+        }
+    }
+
+    private var fullscreenGuiOverlay: some View {
+        ZStack(alignment: .topTrailing) {
+            RobloxGuiViewport(
+                snapshot: guiSnapshot,
+                backdrop: backdrop,
+                onEvent: handleGuiInteraction
+            )
+            .ignoresSafeArea()
+
+            Button {
+                showFullscreenGui = false
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white, .black.opacity(0.6))
+                    .padding(14)
+            }
+        }
+    }
+
+    // MARK: - Console
 
     private var consoleSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -339,19 +637,21 @@ struct ContentView: View {
 
                 Spacer()
 
+                if !guiSnapshot.screens.isEmpty {
+                    Button("Mở GUI") {
+                        selectedTab = 1
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.blue)
+                }
+
                 if let out = execOutput, (!out.output.isEmpty || !out.errorMessage.isEmpty) {
                     Button("Copy") {
                         let combined = [out.output, out.errorMessage].filter { !$0.isEmpty }.joined(separator: "\n")
                         UIPasteboard.general.string = combined
-                        showToast("Đã copy kết quả Console")
+                        showToast("Đã copy Console")
                     }
                     .font(.caption.weight(.semibold))
-
-                    Button("Xóa") {
-                        execOutput = nil
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
             }
 
@@ -361,7 +661,6 @@ struct ContentView: View {
                         if !out.output.isEmpty {
                             Text(out.output)
                                 .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.primary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -372,13 +671,8 @@ struct ContentView: View {
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        if out.output.isEmpty && out.errorMessage.isEmpty {
-                            Text("(Chạy xong, không có output)")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
                     } else {
-                        Text("Nhấn \"Chạy Luau\" để thực thi bằng Luau VM chính thức.")
+                        Text("Nhấn \"Chạy & Xem GUI\" để chạy Luau và dựng giao diện Roblox.")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -386,7 +680,7 @@ struct ContentView: View {
                 }
                 .padding(10)
             }
-            .frame(height: 170)
+            .frame(height: 145)
             .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
@@ -395,7 +689,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Tab 2: Saved Files
+    // MARK: - Tab 3: Saved Files
 
     private var filesTab: some View {
         NavigationStack {
@@ -404,7 +698,7 @@ struct ContentView: View {
                     ContentUnavailableView(
                         "Chưa có tệp Luau nào",
                         systemImage: "doc.text",
-                        description: Text("Bấm nút lưu ở góc trên bên phải màn hình Chạy Luau để lưu script của bạn.")
+                        description: Text("Bấm nút lưu ở góc phải tab Code Luau để lưu script của bạn.")
                     )
                 } else {
                     ForEach(savedFiles) { file in
@@ -435,11 +729,10 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Execution & Persistence
+    // MARK: - VM Actions
 
-    private func runLuau() {
+    private func runLuau(autoOpenGui: Bool) {
         isRunning = true
-        // Chuẩn hóa dấu ngoặc cong do bàn phím iOS tự đổi
         let normalized = code
             .replacingOccurrences(of: "“", with: "\"")
             .replacingOccurrences(of: "”", with: "\"")
@@ -449,23 +742,31 @@ struct ContentView: View {
 
         let timeoutMs = Int32(timeoutSeconds * 1000)
 
-        Task.detached(priority: .userInitiated) {
-            let result: LuauExecutionOutput = normalized.withCString { cStr in
-                let raw = run_luau_script(cStr, timeoutMs)
-                defer { free_luau_result(raw) }
-                let outStr = raw.output.map { String(cString: $0) } ?? ""
-                let errStr = raw.error_message.map { String(cString: $0) } ?? ""
-                return LuauExecutionOutput(
-                    success: raw.success != 0,
-                    elapsedMs: raw.elapsed_ms,
-                    output: outStr,
-                    errorMessage: errStr
-                )
+        Task {
+            let (result, snapshot) = await vmController.run(code: normalized, timeoutMs: timeoutMs)
+            execOutput = result
+            guiSnapshot = snapshot
+            isRunning = false
+            if autoOpenGui && !snapshot.screens.isEmpty {
+                selectedTab = 1
             }
+        }
+    }
 
-            await MainActor.run {
-                execOutput = result
-                isRunning = false
+    private func handleGuiInteraction(nodeId: Int32, eventName: String, arg: String) {
+        Task {
+            let (result, snapshot) = await vmController.fireEvent(nodeId: nodeId, eventName: eventName, arg: arg)
+            guiSnapshot = snapshot
+            if !result.output.isEmpty || !result.errorMessage.isEmpty {
+                let prevOut = execOutput?.output ?? ""
+                let combinedOut = prevOut + result.output
+                execOutput = LuauExecutionOutput(
+                    success: result.success,
+                    hasGui: result.hasGui,
+                    elapsedMs: result.elapsedMs,
+                    output: combinedOut,
+                    errorMessage: result.errorMessage
+                )
             }
         }
     }
@@ -473,9 +774,7 @@ struct ContentView: View {
     private func saveCurrentScript() {
         var name = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { name = "script.luau" }
-        if !name.hasSuffix(".luau") && !name.hasSuffix(".lua") {
-            name += ".luau"
-        }
+        if !name.hasSuffix(".luau") && !name.hasSuffix(".lua") { name += ".luau" }
         currentFileName = name
 
         if let idx = savedFiles.firstIndex(where: { $0.name == name }) {
