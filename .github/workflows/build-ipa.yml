@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/Luau
-          key: luau-ios-arm64-v1
+          key: luau-ios-arm64-v2
 
       - name: Chọn Xcode mới nhất
         run: |
@@ -49,10 +49,14 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/luau-lang/luau.git /tmp/luau
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG_C=$(xcrun --find clang)
+          CLANG_CXX=$(xcrun --find clang++)
 
-          cmake -S /tmp/luau -B /tmp/build-luau \
+          cmake -G "Unix Makefiles" -S /tmp/luau -B /tmp/build-luau \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_C_COMPILER="$CLANG_C" \
+            -DCMAKE_CXX_COMPILER="$CLANG_CXX" \
             -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
@@ -72,10 +76,17 @@ jobs:
           cp -R /tmp/luau/Compiler/include/* Vendor/Luau/include/
           cp -R /tmp/luau/Common/include/* Vendor/Luau/include/
 
-          ARCHIVES=$(find /tmp/build-luau -name '*.a' | tr '\n' ' ')
+          ARCHIVES=$(find /tmp/build-luau -maxdepth 2 -name 'libLuau*.a' | tr '\n' ' ')
           echo "Gộp thư viện: $ARCHIVES"
+          if [ -z "$ARCHIVES" ]; then
+            echo "Lỗi: Không tìm thấy file libLuau*.a sau khi build CMake."
+            exit 1
+          fi
           libtool -static -o Vendor/Luau/libLuauAll.a $ARCHIVES
           ls -lh Vendor/Luau/libLuauAll.a
+
+      - name: Kiểm tra cấu trúc Sources
+        run: ls -la Sources
 
       - name: Tạo Xcode project bằng XcodeGen
         run: xcodegen generate
