@@ -5,6 +5,10 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -16,6 +20,13 @@ jobs:
     steps:
       - name: Checkout mã nguồn
         uses: actions/checkout@v4
+
+      - name: Cache thư viện Luau C++ đã biên dịch
+        id: cache-luau
+        uses: actions/cache@v4
+        with:
+          path: Vendor/Luau
+          key: luau-ios-arm64-v1
 
       - name: Chọn Xcode mới nhất
         run: |
@@ -34,6 +45,7 @@ jobs:
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       - name: Tải và biên dịch nhân Luau C++ chính thức (iOS arm64)
+        if: steps.cache-luau.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/luau-lang/luau.git /tmp/luau
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -101,9 +113,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v1.0-build-${{ github.run_number }}"
+          TAG="v1.1-build-${{ github.run_number }}"
           gh release create "$TAG" LuauRunner.ipa \
             --target "${{ github.sha }}" \
             --title "Luau Studio IPA ($TAG)" \
-            --notes "Ứng dụng chạy ngôn ngữ Luau gốc (Official Luau VM) trên iOS." \
+            --notes "Ứng dụng chạy Luau + xem trực tiếp Roblox GUI tương tác trên iOS." \
             --latest
